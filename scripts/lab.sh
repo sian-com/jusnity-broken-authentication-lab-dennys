@@ -28,7 +28,16 @@ case "$cmd" in
     docker container ls -a --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" \
       --format '  container {{.Names}} ({{.Status}})'
     docker volume ls --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" --format '  volume {{.Name}}'
+    docker network ls --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" --format '  network {{.Name}}'
     docker compose down -v --remove-orphans
+    # 別のブランチの docker-compose.yml で消したとき（COMPOSE_PROJECT_NAME で前のブランチの名前を指定したとき）は、
+    # そのファイルに無いネットワークやボリュームが残る。このプロジェクトのラベルが付いた残りを消す（使用中のものは docker が消さない）
+    for _net in $(docker network ls -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}"); do
+      docker network rm "$_net" >/dev/null && echo "  removed leftover network ${_net}" || echo "  WARN: could not remove network ${_net}" >&2
+    done
+    for _vol in $(docker volume ls -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}"); do
+      docker volume rm "$_vol" >/dev/null && echo "  removed leftover volume ${_vol}" || echo "  WARN: could not remove volume ${_vol}" >&2
+    done
     ;;
   ps)
     docker compose ps -a
