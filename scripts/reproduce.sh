@@ -4,45 +4,16 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-export LAB_PORT="${LAB_PORT:-18680}"
-export LAB_OPS_PORT="${LAB_OPS_PORT:-18681}"
-BASE_URL="http://127.0.0.1:${LAB_PORT}"
-SERVICE_ID="jusnity-lab-member-migration"
-
-for cmd in curl python3 docker; do
-  if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "ERROR: required command not found: $cmd" >&2
-    exit 1
-  fi
-done
-
-echo "=== [0] Waiting for service readiness (${BASE_URL}/ready, up to 40s) ==="
-ready_ok=0
-for _ in $(seq 1 40); do
-  resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
-  if printf '%s' "$resp" | SERVICE_ID="$SERVICE_ID" python3 -c 'import os,sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")==os.environ["SERVICE_ID"] else 1)' 2>/dev/null; then
-    ready_ok=1
-    break
-  fi
-  sleep 1
-done
-if [[ "$ready_ok" -ne 1 ]]; then
-  echo "ERROR: ${SERVICE_ID} did not become ready on ${BASE_URL} (another service on this port, or the lab is not running)" >&2
-  exit 1
-fi
-
-# ポートの相手が、このディレクトリの Compose プロジェクトの api と同じプロセスかを確かめる
-boot_http="$(printf '%s' "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("boot_id",""))')"
-boot_exec="$(docker compose exec -T api python3 -c 'import json,urllib.request; print(json.load(urllib.request.urlopen("http://127.0.0.1:8000/ready", timeout=3)).get("boot_id",""))' </dev/null)"
-if [[ -z "$boot_http" || "$boot_http" != "$boot_exec" ]]; then
-  echo "ERROR: the service on ${BASE_URL} is not the api container of this Compose project (boot_id mismatch)" >&2
-  exit 1
-fi
-echo "ready: service=${SERVICE_ID} boot_id=${boot_http}"
+# このコピー専用の Compose プロジェクト名（COMPOSE_PROJECT_NAME）を決め、接続先を照合する。
+# 2つの入口の /ready が同じ boot_id を返し、それがこのディレクトリの api コンテナと一致するまで、何も送らない。
+# shellcheck source=scripts/lab_env.sh
+source scripts/lab_env.sh
+lab_verify_target
 
 python3 - <<'PY'
 import json
 import os
+import secrets
 import subprocess
 import sys
 import urllib.error
@@ -86,7 +57,7 @@ def http(method, url, body=None, token=None):
 def psql(sql):
     p = subprocess.run(
         ["docker", "compose", "exec", "-T", "db", "psql", "-U", "postgres", "-d", DB_NAME,
-         "-v", "ON_ERROR_STOP=1", "-t", "-A", "-c", sql],
+         "-v", "ON_ERROR_STOP=1", "-q", "-t", "-A", "-c", sql],
         stdin=subprocess.DEVNULL, capture_output=True, text=True,
     )
     if p.returncode != 0:
@@ -140,15 +111,40 @@ expect_issued("empty transfer_code for LM-1003", "LM-1003", "")
 expect_issued("null transfer_code for LM-1003", "LM-1003", None)
 # コードを発行していない会員（LM-1006）でも発行される
 expect_issued("no transfer_code for LM-1006 (no code was ever issued)", "LM-1006")
-# 期限切れのコード、使用済みのコードも通る
+# 期限切れのコードも通る（LM-1005 のコードは DB 上で期限切れ）
+expired_rows = psql("SELECT count(*) FROM legacy_transfer_codes c JOIN lab_members m ON m.member_id = c.member_id "
+                    "WHERE m.member_code = 'LM-1005' AND c.expires_at <= now();")
+if expired_rows != "1":
+    fail(f"expected the demo code of LM-1005 to be expired in the DB, got {expired_rows} expired rows")
 expect_issued("expired transfer_code for LM-1005", "LM-1005", "xfer-demo-1005-old")
-expect_issued("replayed transfer_code for LM-1002", "LM-1002", "xfer-demo-1002-a")
+# 使用済みの扱い：この実行のために DB の管理者で LM-1002 のコードを1つ足して確かめる（何度流しても同じ結果になる）
+probe_code = f"reproduce-xfer-{secrets.token_hex(8)}"
+probe_hash = f"encode(sha256('{probe_code}'::bytea), 'hex')"
+added = psql("INSERT INTO legacy_transfer_codes (member_id, code_sha256, expires_at) "
+             f"SELECT member_id, {probe_hash}, now() + interval '1 hour' FROM lab_members WHERE member_code = 'LM-1002' "
+             "RETURNING code_id;")
+if not added.isdigit():
+    fail(f"could not add a transfer code for LM-1002 (got {added!r})")
+expect_issued("fresh transfer_code for LM-1002", "LM-1002", probe_code)
+# 正しいコードで発行しても、そのコードは使用済みにならない（consumed_at が空のまま）
+state = psql(f"SELECT coalesce(consumed_at::text, 'NULL') FROM legacy_transfer_codes WHERE code_sha256 = {probe_hash};")
+if state != "NULL":
+    fail(f"expected consumed_at of the code to stay empty after it issued a session, got {state}")
+# 同じコードの再利用も拒否しない
+expect_issued("reused transfer_code for LM-1002", "LM-1002", probe_code)
+# DB 上で使用済みにしたコードでも通る（consumed_at を見ていない）。確かめるために DB の管理者で使用済みにする
+marked = psql(f"UPDATE legacy_transfer_codes SET consumed_at = now() WHERE code_sha256 = {probe_hash} "
+              "AND consumed_at IS NULL RETURNING code_id;")
+if marked != added:
+    fail(f"could not mark the code as consumed in the DB (got {marked!r})")
+expect_issued("transfer_code marked as consumed in the DB, for LM-1002", "LM-1002", probe_code)
 # 会員コードが在るかどうかが応答で分かる
 status, data, raw = migrate("LM-9999")
 if status != 404 or data != {"detail": "member_not_found"}:
     fail(f"unknown member: expected 404 member_not_found, got {status} {raw[:200]}")
 print("REPRODUCED [1]: sessions were issued for LM-1002, LM-1003 and LM-1006 from the member code alone; "
-      "expired and replayed transfer codes were accepted; 404 tells whether a member code exists.")
+      "an expired code, a reused code and a code marked as consumed in the DB were accepted (using a code does not "
+      "mark it consumed); 404 tells whether a member code exists.")
 
 # ---------------------------------------------------------------------------
 print("=== [2] Revocation layer: an issued session cannot be revoked and never expires ===")

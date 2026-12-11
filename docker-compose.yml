@@ -1,4 +1,5 @@
-name: jusnity-lab-b2-21-main
+# プロジェクト名はここに固定しない（同じマシンの別のコピーを巻き込まないため）。
+# ./scripts/lab.sh が COMPOSE_PROJECT_NAME（無ければこのディレクトリの実パスから作る名前）で操作する。
 
 services:
   db:
