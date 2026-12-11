@@ -31,12 +31,14 @@ case "$cmd" in
     docker network ls --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" --format '  network {{.Name}}'
     docker compose down -v --remove-orphans
     # 別のブランチの docker-compose.yml で消したとき（COMPOSE_PROJECT_NAME で前のブランチの名前を指定したとき）は、
-    # そのファイルに無いネットワークやボリュームが残る。このプロジェクトのラベルが付いた残りを消す（使用中のものは docker が消さない）
-    for _net in $(docker network ls -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}"); do
-      docker network rm "$_net" >/dev/null && echo "  removed leftover network ${_net}" || echo "  WARN: could not remove network ${_net}" >&2
-    done
-    for _vol in $(docker volume ls -q --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}"); do
-      docker volume rm "$_vol" >/dev/null && echo "  removed leftover volume ${_vol}" || echo "  WARN: could not remove volume ${_vol}" >&2
+    # そのファイルに無いネットワークが残る。このラボの Compose が作るネットワーク（<名前>_default・_frontend・_backend）のうち、
+    # このプロジェクトのラベルが付いたものだけを消す（使用中のものは docker が消さない）。名前付きボリュームは消さない
+    for _suffix in default frontend backend; do
+      _net="${COMPOSE_PROJECT_NAME}_${_suffix}"
+      _owner="$(docker network inspect -f '{{index .Labels "com.docker.compose.project"}}' "$_net" 2>/dev/null || true)"
+      if [[ "$_owner" == "$COMPOSE_PROJECT_NAME" ]]; then
+        docker network rm "$_net" >/dev/null && echo "  removed leftover network ${_net}" || echo "  WARN: could not remove network ${_net}" >&2
+      fi
     done
     ;;
   ps)
