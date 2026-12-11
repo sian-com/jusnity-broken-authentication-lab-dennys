@@ -5,46 +5,17 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-export LAB_PORT="${LAB_PORT:-18680}"
-export LAB_OPS_PORT="${LAB_OPS_PORT:-18681}"
-BASE_URL="http://127.0.0.1:${LAB_PORT}"
-SERVICE_ID="jusnity-lab-member-migration"
-
-for cmd in curl python3 docker; do
-  if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "ERROR: required command not found: $cmd" >&2
-    exit 1
-  fi
-done
-
-echo "=== [0] Waiting for service readiness (${BASE_URL}/ready, up to 40s) ==="
-ready_ok=0
-for _ in $(seq 1 40); do
-  resp="$(curl -fsS -m 2 "${BASE_URL}/ready" 2>/dev/null || true)"
-  if printf '%s' "$resp" | SERVICE_ID="$SERVICE_ID" python3 -c 'import os,sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")==os.environ["SERVICE_ID"] else 1)' 2>/dev/null; then
-    ready_ok=1
-    break
-  fi
-  sleep 1
-done
-if [[ "$ready_ok" -ne 1 ]]; then
-  echo "ERROR: ${SERVICE_ID} did not become ready on ${BASE_URL} (another service on this port, or the lab is not running)" >&2
-  exit 1
-fi
-variant="$(printf '%s' "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("variant",""))')"
+# このコピー専用の Compose プロジェクト名（COMPOSE_PROJECT_NAME）を決め、接続先を照合する。
+# 2つの入口の /ready が同じ boot_id を返し、それがこのディレクトリの api コンテナと一致するまで、何も送らない。
+# shellcheck source=scripts/lab_env.sh
+source scripts/lab_env.sh
+lab_verify_target
+variant="$(python3 -c 'import json,os,urllib.request; print(json.load(urllib.request.urlopen("http://127.0.0.1:%s/ready" % os.environ["LAB_PORT"], timeout=3)).get("variant",""))')"
 if [[ "$variant" != "hardened-solution" ]]; then
-  echo "ERROR: the service on ${BASE_URL} reports variant='${variant}', expected 'hardened-solution'" >&2
+  echo "ERROR: the service on 127.0.0.1:${LAB_PORT} reports variant='${variant}', expected 'hardened-solution'" >&2
   exit 1
 fi
-
-# ポートの相手が、このディレクトリの Compose プロジェクトの api と同じプロセスかを確かめる
-boot_http="$(printf '%s' "$resp" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("boot_id",""))')"
-boot_exec="$(docker compose exec -T api python3 -c 'import json,urllib.request; print(json.load(urllib.request.urlopen("http://127.0.0.1:8000/ready", timeout=3)).get("boot_id",""))' </dev/null)"
-if [[ -z "$boot_http" || "$boot_http" != "$boot_exec" ]]; then
-  echo "ERROR: the service on ${BASE_URL} is not the api container of this Compose project (boot_id mismatch)" >&2
-  exit 1
-fi
-echo "ready: service=${SERVICE_ID} variant=${variant} boot_id=${boot_http}"
+echo "variant=${variant}"
 
 python3 - <<'PY'
 import concurrent.futures
@@ -74,6 +45,7 @@ expected_issue = []    # 発行の試行の記録に、この順で残るはず�
 expected_access = []   # 取得の記録に、この順で残るはずの行
 secrets_used = set()   # 記録に入っていてはいけない値（トークン・引き継ぎコード）
 active_ids = set()     # この実行で発行して、まだ失効させていないセッション
+ops_no_store = []      # Cache-Control: no-store を確かめた運用者の入口の応答
 
 
 def fail(msg):
@@ -230,7 +202,12 @@ def me(label, sess, expect):
 
 
 def ops(method, path, body=None, token=OPS_TOKEN, raw_body=None):
-    return http(method, f"{OPS}{path}", body=body, token=token, raw_body=raw_body)
+    """運用者の入口への要求。応答（成功・拒否とも）に Cache-Control: no-store が付いていることも確かめる。"""
+    status, parsed, raw, rh = http(method, f"{OPS}{path}", body=body, token=token, raw_body=raw_body)
+    if (rh.get("Cache-Control") or "").lower() != "no-store":
+        fail(f"{method} {path} on the operator entrance: expected Cache-Control: no-store, got {rh.get('Cache-Control')!r} (status {status})")
+    ops_no_store.append(f"{method} {path.split('?')[0]}")
+    return status, parsed, raw, rh
 
 
 def expect_ops_auth(label, method, path, body=None):
@@ -394,6 +371,13 @@ for label, s in (("2h before the period", S_old), ("1us before the period", S_be
                  ("at the end", S_at_to), ("1us after the period", S_after)):
     me(f"[2] fixture session {label}, before the revoke", s, "allowed")
 expected_ids = sorted(active_ids | {S_at_from["session_id"], S_at_to["session_id"]})
+# 期間の中に、この実行が作っていないセッションがあれば、失効させる前に止まる（同じ DB を別の利用者が使っている）
+in_window = psql(f"SELECT coalesce(string_agg(session_id::text, ',' ORDER BY session_id), '') FROM app_sessions "
+                 f"WHERE revoked_at IS NULL AND issued_at >= TIMESTAMPTZ '{win_from}' AND issued_at <= TIMESTAMPTZ '{win_to}';")
+if in_window != ",".join(str(i) for i in expected_ids):
+    print(f"ERROR: the revoke window holds sessions that this run did not create (expected {expected_ids}, found [{in_window}]). "
+          "Another client seems to use this lab; nothing was revoked. Run the check on a lab of its own.", file=sys.stderr)
+    sys.exit(1)
 status, data, raw, _ = ops("POST", "/ops/sessions/revoke", body={"issued_from": win_from, "issued_to": win_to})
 if status != 200 or data != {"revoked": len(expected_ids), "session_ids": expected_ids}:
     fail(f"[2] revoke by issuance period: expected revoked ids {expected_ids}, got {status} {raw[:300]}")
@@ -548,11 +532,25 @@ got = alerts_after(base_id)
 if got != [want]:
     fail(f"[4] expected the issued attempt to be counted: {want}, got {got}")
 
-# 時間の境界：9分前の試行は数え、11分前の試行は数えない（検査のために、DB の管理者で記録の時刻をずらす）
-psql(f"UPDATE credential_issue_logs SET occurred_at = occurred_at - INTERVAL '9 minutes' WHERE log_id > {base_id};")
+# 時間の境界：9分前の試行は数え、11分前の試行は数えない（検査のために、DB の管理者で記録の時刻をずらす）。
+# ずらすのはこの実行の11件だけ。ほかの記録が増えていれば、ずらす前に止まる（同じ DB を別の利用者が使っている）
+burst_ids = list(range(base_id + 1, base_id + 12))
+found_ids = psql(f"SELECT coalesce(string_agg(log_id::text, ',' ORDER BY log_id), '') FROM credential_issue_logs WHERE log_id > {base_id};")
+if found_ids != ",".join(str(i) for i in burst_ids):
+    print(f"ERROR: issue records other than the 11 attempts of this run were added (found [{found_ids}]). "
+          "Another client seems to use this lab; no record time was changed. Run the check on a lab of its own.", file=sys.stderr)
+    sys.exit(1)
+
+def backdate(minutes):
+    moved = psql(f"WITH u AS (UPDATE credential_issue_logs SET occurred_at = occurred_at - INTERVAL '{minutes} minutes' "
+                 f"WHERE log_id BETWEEN {burst_ids[0]} AND {burst_ids[-1]} RETURNING 1) SELECT count(*) FROM u;")
+    if moved != str(len(burst_ids)):
+        fail(f"[4] expected to move the time of {len(burst_ids)} records, moved {moved}")
+
+backdate(9)
 if alerts_after(base_id) != [want]:
     fail("[4] attempts 9 minutes old must still be counted (window is 10 minutes)")
-psql(f"UPDATE credential_issue_logs SET occurred_at = occurred_at - INTERVAL '2 minutes' WHERE log_id > {base_id};")
+backdate(2)
 if alerts_after(base_id) != []:
     fail("[4] attempts 11 minutes old must not be counted (window is 10 minutes)")
 expect_ops_auth("[4] GET /ops/alerts", "GET", "/ops/alerts")
@@ -588,9 +586,7 @@ if status != 200:
 def inspect(fmt, cid):
     return run(["docker", "inspect", "-f", fmt, cid])
 
-project = json.loads(run(["docker", "compose", "config", "--format", "json"])).get("name", "")
-if not project:
-    fail("[5] could not read the Compose project name")
+project = os.environ["COMPOSE_PROJECT_NAME"]
 cids = {svc: run(["docker", "container", "ls", "-q",
                   "--filter", f"label=com.docker.compose.project={project}",
                   "--filter", f"label=com.docker.compose.service={svc}"]) for svc in ("db", "api", "gateway")}
@@ -694,7 +690,8 @@ for label, want_state, state in res["results"]:
 me("[5] revoked session of A after the probes", SA, "denied_revoked")
 expect_reject("consumed code of A after the probes", {"legacy_member_code": A["member_code"], "transfer_code": a1}, "consumed_proof", A["member_code"])
 print("PASS [5]: /ops/ is unreachable from the public entrance (11 forms); only gateway publishes ports, on 127.0.0.1; "
-      "api runs as non-root; db sits on an internal network only; 20 operations are denied with 42501 and 2 with 23001.")
+      "api runs as non-root; db sits on an internal network only; 20 operations are denied with 42501 and 2 with 23001; "
+      f"all {len(ops_no_store)} operator responses carried Cache-Control: no-store.")
 
 print("ALL FIXED VERIFICATION CHECKS PASSED")
 PY

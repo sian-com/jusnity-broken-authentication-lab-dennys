@@ -34,6 +34,14 @@ logger = logging.getLogger("lab_member_app")
 app = FastAPI(title="Lab Member App (demo)", docs_url=None, redoc_url=None, openapi_url=None)
 
 
+@app.middleware("http")
+async def no_store(request: Request, call_next):
+    # api の応答はすべて（運用者の入口の記録・警告・セッション一覧を含む）キャッシュさせない
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 class MigrationRequest(BaseModel):
     legacy_member_code: Optional[str] = None
     transfer_code: Optional[str] = None
