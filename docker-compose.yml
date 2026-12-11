@@ -1,4 +1,4 @@
-name: jusnity-lab-b2-21-main
+name: jusnity-lab-b2-21-solution
 
 services:
   db:
@@ -9,6 +9,8 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_member_app"]
       interval: 2s
@@ -24,6 +26,9 @@ services:
         condition: service_healthy
     expose:
       - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
@@ -36,3 +41,11 @@ services:
       - "127.0.0.1:${LAB_PORT:-18680}:8080"
       # 運用者の入口（/ops/ 以下だけを通す）
       - "127.0.0.1:${LAB_OPS_PORT:-18681}:8081"
+    networks:
+      - frontend
+
+networks:
+  frontend:
+  # db は外へ出られない内部ネットワークだけにつなぐ
+  backend:
+    internal: true
