@@ -95,6 +95,14 @@ def handle_db_error(_request: Request, exc: psycopg.Error):
     return JSONResponse(status_code=500, content={"detail": "internal_server_error"}, headers=NO_STORE)
 
 
+@app.exception_handler(Exception)
+def handle_unexpected_error(_request: Request, exc: Exception):
+    # 処理されない例外（例外のハンドラの中で起きたものを含む）の 500 にも no-store を付ける。
+    # この応答は no_store のミドルウェアの外側（ServerErrorMiddleware）で作られるので、ここで付ける
+    logger.error("unhandled error: %s", type(exc).__name__)
+    return JSONResponse(status_code=500, content={"detail": "internal_server_error"}, headers=NO_STORE)
+
+
 @app.exception_handler(RequestValidationError)
 def handle_validation_error(request: Request, _exc: RequestValidationError):
     # 形の崩れた発行の要求も、発行の試行として記録する

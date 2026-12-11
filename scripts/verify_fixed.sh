@@ -612,6 +612,11 @@ uid = run(["docker", "compose", "exec", "-T", "api", "python3", "-c",
            "print([l.split()[1] for l in open('/proc/1/status') if l.startswith('Uid:')][0])"])
 if not uid.isdigit() or uid == "0":
     fail(f"[5] api PID 1 runs as uid={uid!r}, expected a non-root uid")
+# 実行するユーザーは、自分のコード（/app/main.py）と /app を書き換えられない（root の所有・読み取りだけ）
+code_access = run(["docker", "compose", "exec", "-T", "api", "python3", "-c",
+                   "import os; print(os.stat('/app/main.py').st_uid, os.access('/app/main.py', os.W_OK), os.access('/app', os.W_OK))"])
+if code_access != "0 False False":
+    fail(f"[5] api code must be root-owned and read-only for the running user (uid owner, writable file, writable dir = {code_access!r})")
 
 # db は内部ネットワーク（internal: true）だけにつながっている
 db_nets = list(json.loads(inspect("{{json .NetworkSettings.Networks}}", cids["db"])).keys())
@@ -690,7 +695,7 @@ for label, want_state, state in res["results"]:
 me("[5] revoked session of A after the probes", SA, "denied_revoked")
 expect_reject("consumed code of A after the probes", {"legacy_member_code": A["member_code"], "transfer_code": a1}, "consumed_proof", A["member_code"])
 print("PASS [5]: /ops/ is unreachable from the public entrance (11 forms); only gateway publishes ports, on 127.0.0.1; "
-      "api runs as non-root; db sits on an internal network only; 20 operations are denied with 42501 and 2 with 23001; "
+      "api runs as non-root and cannot write its own code; db sits on an internal network only; 20 operations are denied with 42501 and 2 with 23001; "
       f"all {len(ops_no_store)} operator responses carried Cache-Control: no-store.")
 
 print("ALL FIXED VERIFICATION CHECKS PASSED")

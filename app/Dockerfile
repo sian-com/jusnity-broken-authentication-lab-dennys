@@ -9,8 +9,8 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# コードは root の所有のまま（644）にし、実行するユーザー（appuser）からは読むだけにする
 COPY main.py .
-RUN chown -R appuser:appuser /app
 
 USER appuser
 EXPOSE 8000
